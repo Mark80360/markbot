@@ -145,7 +145,7 @@ def setup_logging(
             level="DEBUG",
             format=file_format,
             colorize=False,
-            rotation="10 MB",
+            rotation="00:00",  # rotate daily at midnight
             retention="7 days",
             backtrace=True,
             diagnose=True,

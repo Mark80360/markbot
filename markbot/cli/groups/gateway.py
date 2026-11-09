@@ -25,7 +25,9 @@ from markbot.cli.daemon import (
     read_pid,
     read_restart_sentinel,
     remove_pid,
+    rotate_stale_gateway_log,
     spawn_detached_restarter,
+    start_daily_log_rotation,
     start_daemon,
     terminate_process,
     write_gateway_params,
@@ -99,6 +101,12 @@ def run_gateway_foreground(port: int, workspace: str | None, config: str | None,
     stderr_is_log = not sys.stderr.isatty()
     if stderr_is_log:
         console.no_color = True
+        # Daemon mode: stdout/stderr point at gateway.log.  Rotate a
+        # previous-day log left over from a direct --foreground launch
+        # (``gateway start`` already did this in the parent) and start
+        # the midnight watcher that renames gateway.log to <date>.log.
+        rotate_stale_gateway_log()
+        start_daily_log_rotation()
 
     setup_logging(
         verbose=verbose,

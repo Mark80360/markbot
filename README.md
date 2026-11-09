@@ -213,7 +213,7 @@ markbot gateway restart
 markbot gateway stop                  # (--force 强杀)
 ```
 
-- PID 文件位于 `~/.markbot/gateway/`；守护日志 `~/.markbot/gateway/gateway.log`，Agent 事件日志 `~/.markbot/logs/agent.log`。
+- PID 文件位于 `~/.markbot/gateway/`；守护日志 `~/.markbot/gateway/gateway.log`（按天轮转：跨天后自动改名为 `YYYY-MM-DD.log`，重启追加不丢失，30 天后自动清理），Agent 事件日志 `~/.markbot/logs/agent.log`。
 - 启动时预检端口占用。相关配置键：`gateway.host`（默认 `127.0.0.1`）、`gateway.port`（默认 `18790`）、`gateway.heartbeat.*`、`channels.<name>.enabled`。
 - 网关同时承载 Cron、Heartbeat、Dream、Autopilot 等后台服务。
 

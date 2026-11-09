@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import typer
@@ -51,6 +54,164 @@ def _gateway_paths():
         "agent_log_dir": get_logs_dir(),
         "agent_log_file": get_logs_dir() / "agent.log",
     }
+
+
+# ---------------------------------------------------------------------------
+# Daily gateway log rotation
+# ---------------------------------------------------------------------------
+#
+# The gateway daemon's stdout/stderr point at ``gateway.log``.  To keep
+# that file small and to preserve logs across restarts:
+#
+#   1. At startup, a ``gateway.log`` last written on a *previous* day is
+#      renamed to ``<YYYY-MM-DD>.log`` and a fresh ``gateway.log`` is
+#      opened in append mode (same-day restarts keep appending instead
+#      of truncating).
+#   2. While the daemon runs, a background watcher redirects stdout /
+#      stderr via ``os.dup2`` just after midnight, renames the old log
+#      to ``<YYYY-MM-DD>.log`` and reopens ``gateway.log``.
+#   3. Dated logs older than ``LOG_RETENTION_DAYS`` are deleted.
+
+LOG_ROTATION_CHECK_INTERVAL_S = 30.0
+LOG_RETENTION_DAYS = 30
+_DATED_LOG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(_\d+)?\.log$")
+
+
+def _today_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _unique_dated_log_path(date_str: str) -> Path:
+    """Return ``<date>.log`` in the gateway dir, adding a _N suffix if taken."""
+    paths = _gateway_paths()
+    candidate = paths["pid_dir"] / f"{date_str}.log"
+    suffix = 1
+    while candidate.exists():
+        candidate = paths["pid_dir"] / f"{date_str}_{suffix}.log"
+        suffix += 1
+    return candidate
+
+
+def _redirect_stdout_stderr(handle) -> None:
+    """Point fds 1 and 2 at the given open file object."""
+    os.dup2(handle.fileno(), 1)
+    os.dup2(handle.fileno(), 2)
+
+
+def rotate_stale_gateway_log() -> Path | None:
+    """Rename a previous-day ``gateway.log`` to ``<date>.log`` at startup.
+
+    Called before the daemon opens the log file for appending.  Returns
+    the rename target, or None when there was nothing to rotate.
+    """
+    paths = _gateway_paths()
+    log = paths["log_file"]
+    try:
+        if not log.exists() or log.stat().st_size == 0:
+            return None
+        mtime_date = datetime.fromtimestamp(log.stat().st_mtime).strftime("%Y-%m-%d")
+        if mtime_date >= _today_str():
+            return None
+        target = _unique_dated_log_path(mtime_date)
+        log.rename(target)
+        return target
+    except OSError:
+        return None
+
+
+def _rotate_active_gateway_log(date_str: str) -> Path | None:
+    """Rotate ``gateway.log`` to ``<date>.log`` while the daemon is running.
+
+    The daemon holds fds 1/2 on the log file, and Windows refuses to
+    rename an open file — so stdout/stderr are first redirected to a
+    temp file, the rename happens handle-free, and the fds are then
+    pointed back at a fresh ``gateway.log``.  Lines written during that
+    window are appended to the dated file afterwards.
+    """
+    paths = _gateway_paths()
+    log = paths["log_file"]
+    if not log.exists():
+        return None
+
+    tmp_path = paths["pid_dir"] / "gateway.log.rotating"
+    try:
+        tmp = open(tmp_path, "a", encoding="utf-8")
+        _redirect_stdout_stderr(tmp)
+        tmp.close()
+
+        target = _unique_dated_log_path(date_str)
+        log.rename(target)
+
+        fresh = open(log, "a", encoding="utf-8")
+        _redirect_stdout_stderr(fresh)
+        fresh.close()
+
+        # Fold anything written into the temp file during the redirect
+        # window into the dated log, then clean up.
+        try:
+            if tmp_path.exists() and tmp_path.stat().st_size > 0:
+                buffered = tmp_path.read_text(encoding="utf-8", errors="replace")
+                with open(target, "a", encoding="utf-8") as dated:
+                    dated.write(buffered)
+            tmp_path.unlink()
+        except OSError:
+            pass
+        return target
+    except OSError:
+        # Best-effort: make sure fds 1/2 point at *some* file again.
+        try:
+            fallback = open(log, "a", encoding="utf-8")
+            _redirect_stdout_stderr(fallback)
+            fallback.close()
+        except OSError:
+            pass
+        return None
+
+
+def cleanup_dated_gateway_logs() -> None:
+    """Delete dated gateway logs older than ``LOG_RETENTION_DAYS`` days."""
+    paths = _gateway_paths()
+    cutoff = time.time() - LOG_RETENTION_DAYS * 86400
+    try:
+        for entry in paths["pid_dir"].iterdir():
+            if not _DATED_LOG_RE.match(entry.name):
+                continue
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def start_daily_log_rotation() -> None:
+    """Start the background watcher that rotates ``gateway.log`` at midnight.
+
+    Only meaningful in daemon mode, where stdout/stderr are redirected
+    to the log file.  The watcher polls the wall clock; when the date
+    changes it renames ``gateway.log`` to the day it was opened and
+    reopens a fresh ``gateway.log``.  A same-day restart appends to the
+    existing file, so the stored date stays accurate.
+    """
+    state = {"date": _today_str()}
+    cleanup_dated_gateway_logs()
+
+    def _watch() -> None:
+        while True:
+            time.sleep(LOG_ROTATION_CHECK_INTERVAL_S)
+            try:
+                today = _today_str()
+                if today == state["date"]:
+                    continue
+                _rotate_active_gateway_log(state["date"])
+                state["date"] = today
+                cleanup_dated_gateway_logs()
+            except Exception:
+                # Never let the watcher take the daemon down.
+                continue
+
+    threading.Thread(target=_watch, name="gateway-log-rotator", daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +333,9 @@ def start_daemon(port: int, workspace: str | None, config_path: str | None, verb
     from markbot.cli.groups.gateway import run_gateway_foreground
 
     ensure_pid_dir()
+    # A previous-day gateway.log is renamed to <date>.log before we
+    # open a fresh one; a same-day log stays and is appended to below.
+    rotate_stale_gateway_log()
     paths = _gateway_paths()
     log_file_path = paths["log_file"]
 
@@ -200,7 +364,7 @@ def start_daemon(port: int, workspace: str | None, config_path: str | None, verb
             | subprocess.CREATE_NO_WINDOW
         )
 
-        with open(log_file_path, "w") as log_file:
+        with open(log_file_path, "a") as log_file:
             process = subprocess.Popen(
                 cmd,
                 stdout=log_file,
@@ -240,7 +404,7 @@ def start_daemon(port: int, workspace: str | None, config_path: str | None, verb
         os.setsid()
         sys.stdin.close()
         ensure_pid_dir()
-        with open(log_file_path, "w") as log_file:
+        with open(log_file_path, "a") as log_file:
             os.dup2(log_file.fileno(), sys.stdout.fileno())
             os.dup2(log_file.fileno(), sys.stderr.fileno())
         try:
