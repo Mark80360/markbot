@@ -1,6 +1,6 @@
 # MarkBot 🦞
 
-**本项目不再更新** 新项目请关注 MarkBot2 ，让你的 AI Agent 更智能，扩展更方便。  https://github.com/Mark80360/markbot2
+**本项目不再更新** 新项目请关注 MarkBot2 ，让你的 AI Agent 更智能，扩展更方便。  [MarkBot2](https://github.com/Mark80360/markbot2)
 
 一个**可自托管（self-hosted）的全功能个人 AI 助手框架**：将 LLM、聊天渠道、工具执行与长期记忆组装成单个进程即可运行的智能体（Agent）。MarkBot 擅长复杂任务规划与软件开发，支持多模型自动容错、多渠道接入、向量记忆、技能扩展、定时任务与全自动任务流水线。
 
